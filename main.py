@@ -7,6 +7,7 @@ from typing import Annotated
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlmodel import Field, Session, SQLModel, create_engine, select, text
+from sqlalchemy import inspect
 from datetime import datetime, timezone
 import base64
 import uuid
@@ -44,18 +45,41 @@ class Conversacion(SQLModel, table=True):
 sqlite_file_name = "chatbot.db"
 sqlite_url = f"sqlite:///{sqlite_file_name}"
 
-connect_args = {"check_same_thread": False}
-engine = create_engine(sqlite_url, connect_args=connect_args)
+# Render entrega la URL como "postgresql://"; SQLAlchemy necesita el driver explicito.
+def _normalizar_url(url: str) -> str:
+    url = url.strip()
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        url = "postgresql+psycopg://" + url[len("postgresql://"):]
+    return url
+
+def _crear_engine():
+    database_url = os.environ.get("DATABASE_URL") or os.environ.get("INTERNAL_DATABASE_URL")
+    if database_url:
+        try:
+            pg_engine = create_engine(_normalizar_url(database_url), pool_pre_ping=True, pool_recycle=300)
+            with pg_engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            print("Base de datos: PostgreSQL")
+            return pg_engine
+        except Exception as exc:
+            print(f"No se pudo conectar a PostgreSQL ({exc}). Se usara SQLite.")
+    print("Base de datos: SQLite")
+    return create_engine(sqlite_url, connect_args={"check_same_thread": False})
+
+engine = _crear_engine()
 
 def create_db_and_tables():
     SQLModel.metadata.create_all(engine)
-    # create_all no agrega columnas a tablas existentes: migracion manual
+    # create_all no agrega columnas a tablas existentes: migracion manual (compatible con SQLite y PostgreSQL)
+    inspector = inspect(engine)
     with engine.begin() as conn:
         for tabla in ("conversacion", "mensaje"):
-            cols = [r[1] for r in conn.execute(text(f"PRAGMA table_info({tabla})"))]
+            cols = [c["name"] for c in inspector.get_columns(tabla)]
             if "usuario_id" not in cols:
                 conn.execute(text(f"ALTER TABLE {tabla} ADD COLUMN usuario_id INTEGER REFERENCES usuario(id)"))
-        cols = [r[1] for r in conn.execute(text("PRAGMA table_info(mensaje)"))]
+        cols = [c["name"] for c in inspector.get_columns("mensaje")]
         if "tipo" not in cols:
             conn.execute(text("ALTER TABLE mensaje ADD COLUMN tipo VARCHAR DEFAULT 'texto' NOT NULL"))
         if "imagen_path" not in cols:
